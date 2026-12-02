@@ -1,0 +1,29 @@
+[package]
+name = "diskscope"
+version = "0.1.0"
+edition = "2024"
+description = "Disk health and S.M.A.R.T. viewer for Windows, built with GPUI"
+license = "MIT"
+repository = "https://github.com/ZMol7X1Gl2/diskscope"
+readme = "README.md"
+keywords = ["smart", "disk", "nvme", "health", "gpui"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+gpui = "0.2.2"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
