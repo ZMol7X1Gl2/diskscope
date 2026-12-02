@@ -23,7 +23,8 @@ if (-not $signtool) { throw "signtool.exe not found (install the Windows SDK)" }
 
 $pfx = Join-Path ([IO.Path]::GetTempPath()) ("sign-" + [guid]::NewGuid() + ".pfx")
 try {
-    [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_PFX_BASE64))
+    $b64 = $env:SIGNING_CERT_PFX_BASE64 -replace '[^A-Za-z0-9+/=]', ''
+    [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($b64))
     & $signtool sign /fd SHA256 /f $pfx /p $env:SIGNING_CERT_PASSWORD `
         /tr $TimestampUrl /td SHA256 /d "DiskScope" $File
     if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }

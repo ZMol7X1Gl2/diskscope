@@ -1,4 +1,4 @@
-name: Release
+﻿name: Release
 
 # Push a tag like `v0.1.0` to build, sign and publish a GitHub release.
 on:
@@ -22,7 +22,7 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.TAG }}
 
