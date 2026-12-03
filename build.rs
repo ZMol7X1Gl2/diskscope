@@ -1,4 +1,4 @@
-//! Embeds Windows version information (file Properties → Details) into the exe.
+//! Embeds the app icon and Windows version information into the exe.
 
 fn main() {
     #[cfg(windows)]
@@ -9,8 +9,10 @@ fn main() {
             "DiskScope - disk health and S.M.A.R.T. viewer",
         )
         .set("ProductName", "DiskScope")
-        .set("LegalCopyright", "MIT License");
-        // An icon can be added later with `res.set_icon("assets/diskscope.ico")`.
+        .set("LegalCopyright", "MIT License")
+        // Resource ID 1: also picked up by GPUI for the window/taskbar icon.
+        .set_icon("assets/diskscope.ico");
+        println!("cargo:rerun-if-changed=assets/diskscope.ico");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed Windows resources: {e}");
         }
