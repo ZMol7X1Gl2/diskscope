@@ -128,18 +128,33 @@ pub fn parse_identify(id: &[u8; 512]) -> Identify {
     out
 }
 
-/// Size of one unit in the "Total LBAs Written/Read" attributes. Vendors are
-/// inconsistent; a few well-known families report in larger units.
+/// Size of one unit in the "Total LBAs Written/Read" attributes (F1/F2).
+/// Vendors are inconsistent; some well-known families use larger units.
+const LBA_UNITS: &[(&str, u64)] = &[
+    // SanDisk / WD Blue & Green SSDs report GiB.
+    ("SANDISK", 1 << 30),
+    ("WDS", 1 << 30),
+    ("WD ", 1 << 30),
+    // Kingston A400 / UV400 report GiB.
+    ("KINGSTON SA400", 1 << 30),
+    ("KINGSTON SUV", 1 << 30),
+    // Intel SATA SSDs report 32 MiB units.
+    ("INTEL SSD", 32 << 20),
+];
+
 pub fn lba_unit_bytes(model: &str) -> u64 {
     let m = model.to_ascii_uppercase();
-    if m.contains("SANDISK") || m.contains("WDS") || m.starts_with("WD ") {
-        // SanDisk / WD Blue SSDs report GiB in 241/242.
-        1 << 30
-    } else if m.starts_with("KINGSTON SA400") || m.starts_with("KINGSTON SUV") {
-        1 << 30
-    } else {
-        512
-    }
+    LBA_UNITS
+        .iter()
+        .find(|(pat, _)| {
+            // Prefixes ending in a space are matched at the start only.
+            if pat.ends_with(' ') {
+                m.starts_with(pat)
+            } else {
+                m.contains(pat)
+            }
+        })
+        .map_or(512, |&(_, unit)| unit)
 }
 
 pub fn attribute_name(id: u8) -> &'static str {
@@ -266,6 +281,17 @@ mod tests {
         assert_eq!(attrs[1].threshold, None);
         assert!(attrs[2].failing());
         assert_eq!(attrs[2].name, "Percent Lifetime Remaining");
+    }
+
+    #[test]
+    fn lba_units_by_model() {
+        assert_eq!(lba_unit_bytes("Samsung SSD 870 EVO 1TB"), 512);
+        assert_eq!(lba_unit_bytes("WDC WDS500G2B0A-00SM50"), 1 << 30);
+        assert_eq!(lba_unit_bytes("SanDisk SDSSDA240G"), 1 << 30);
+        assert_eq!(lba_unit_bytes("KINGSTON SA400S37240G"), 1 << 30);
+        assert_eq!(lba_unit_bytes("INTEL SSDSC2KW256G8"), 32 << 20);
+        // "WD " must be a prefix, not anywhere in the model.
+        assert_eq!(lba_unit_bytes("FOO WD 123"), 512);
     }
 
     #[test]

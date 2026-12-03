@@ -25,7 +25,7 @@ pub fn parse_health_log(b: &[u8]) -> Option<NvmeHealthLog> {
     }
     Some(NvmeHealthLog {
         critical_warning: b[0],
-        temperature_c: kelvin_to_c(u16::from_le_bytes([b[1], b[2]])).unwrap_or(0),
+        temperature_c: kelvin_to_c(u16::from_le_bytes([b[1], b[2]])),
         available_spare: b[3],
         spare_threshold: b[4],
         percent_used: b[5],
@@ -87,7 +87,7 @@ pub fn parse_identify_controller(b: &[u8]) -> Option<IdentifyController> {
         features.push("TRIM");
     }
     if vwc & 1 != 0 {
-        features.push("VolatileWriteCache");
+        features.push("Volatile Write Cache");
     }
     if oacs & (1 << 2) != 0 {
         features.push("Firmware Update");
@@ -125,7 +125,7 @@ mod tests {
         b[128..144].copy_from_slice(&12_739u128.to_le_bytes());
         b[200..202].copy_from_slice(&341u16.to_le_bytes()); // sensor 1: 68 °C
         let log = parse_health_log(&b).unwrap();
-        assert_eq!(log.temperature_c, 33);
+        assert_eq!(log.temperature_c, Some(33));
         assert_eq!(log.available_spare, 100);
         assert_eq!(log.percent_used, 8);
         assert_eq!(log.data_units_written, 164_244_174);
@@ -136,6 +136,7 @@ mod tests {
     #[test]
     fn rejects_short_buffers() {
         assert!(parse_health_log(&[0u8; 100]).is_none());
+        assert_eq!(parse_health_log(&[0u8; 512]).unwrap().temperature_c, None);
         assert!(parse_identify_controller(&[0u8; 512]).is_none());
     }
 

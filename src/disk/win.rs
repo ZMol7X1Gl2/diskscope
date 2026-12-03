@@ -1,6 +1,7 @@
 //! Windows backend: raw DeviceIoControl queries against \\.\PhysicalDriveN.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -12,8 +13,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
+use super::parse::{
+    BUS_TYPE_ATA, BUS_TYPE_NVME, BUS_TYPE_SATA, BUS_TYPE_USB, bus_name, c_string_at,
+    first_disk_extent, parse_drive_layout, parse_temperature_descriptor, protocol_data_payload,
+    u32_at, u64_at,
+};
 use super::{
-    Disk, MediaKind, Partition, ScanResult, SmartData, Temperature, Volume, ata, health, nvme,
+    Disk, MediaKind, Partition, ScanOptions, ScanResult, SmartData, SmartUnavailable, Temperature,
+    Volume, ata, health, nvme,
 };
 
 // IOCTL codes (winioctl.h / ntddscsi.h / ntddvol.h).
@@ -37,18 +44,27 @@ const PROTOCOL_TYPE_NVME: u32 = 3;
 const NVME_DATA_TYPE_IDENTIFY: u32 = 1;
 const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
 
-const BUS_TYPE_NVME: u32 = 17;
-const BUS_TYPE_SATA: u32 = 11;
-const BUS_TYPE_ATA: u32 = 3;
+// ATA commands / SMART features.
+const ATA_IDENTIFY_DEVICE: u8 = 0xEC;
+const ATA_CHECK_POWER_MODE: u8 = 0xE5;
+const ATA_SMART: u8 = 0xB0;
+const SMART_READ_DATA: u8 = 0xD0;
+const SMART_READ_THRESHOLDS: u8 = 0xD1;
+const SMART_RETURN_STATUS: u8 = 0xDA;
+
+// ATA_PASS_THROUGH_EX
+const ATA_PT_HDR: usize = 48;
+const ATA_FLAGS_DRDY_REQUIRED: u16 = 0x01;
+const ATA_FLAGS_DATA_IN: u16 = 0x02;
 
 struct Handle(HANDLE);
 
 impl Handle {
     fn open(path: &str, access: u32) -> Option<Handle> {
-        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let path = wide(path.as_ref());
         let h = unsafe {
             CreateFileW(
-                wide.as_ptr(),
+                path.as_ptr(),
                 access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
@@ -119,50 +135,8 @@ impl Drop for Handle {
     }
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-fn c_string_at(b: &[u8], offset: u32) -> String {
-    let o = offset as usize;
-    if o == 0 || o >= b.len() {
-        return String::new();
-    }
-    let end = b[o..]
-        .iter()
-        .position(|&c| c == 0)
-        .map_or(b.len(), |p| o + p);
-    String::from_utf8_lossy(&b[o..end]).trim().to_string()
-}
-
-fn bus_name(bus: u32) -> &'static str {
-    match bus {
-        1 => "SCSI",
-        2 => "ATAPI",
-        3 => "ATA",
-        4 => "IEEE 1394",
-        5 => "SSA",
-        6 => "Fibre Channel",
-        7 => "USB",
-        8 => "RAID",
-        9 => "iSCSI",
-        10 => "SAS",
-        11 => "SATA",
-        12 => "SD",
-        13 => "MMC",
-        14 => "Virtual",
-        15 => "File-backed Virtual",
-        16 => "Storage Spaces",
-        17 => "NVMe",
-        18 => "SCM",
-        19 => "UFS",
-        _ => "Unknown",
-    }
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
 }
 
 pub fn is_elevated() -> bool {
@@ -173,13 +147,8 @@ pub fn relaunch_elevated() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let exe: Vec<u16> = exe
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let verb: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+    let exe = wide(exe.as_os_str());
+    let verb = wide("runas".as_ref());
     let r = unsafe {
         windows_sys::Win32::UI::Shell::ShellExecuteW(
             null_mut(),
@@ -193,7 +162,7 @@ pub fn relaunch_elevated() -> bool {
     r as usize > 32
 }
 
-pub fn scan() -> ScanResult {
+pub fn scan(opts: ScanOptions, previous: Option<&ScanResult>) -> ScanResult {
     let elevated = is_elevated();
     let mut errors = Vec::new();
     let volumes = enumerate_volumes();
@@ -203,8 +172,7 @@ pub fn scan() -> ScanResult {
         let path = format!(r"\\.\PhysicalDrive{index}");
         // Read/write access is needed for SMART pass-through; fall back to a
         // query-only handle when not elevated.
-        let rw = Handle::open(&path, GENERIC_READ | GENERIC_WRITE);
-        let h = match rw {
+        let (h, rw) = match Handle::open(&path, GENERIC_READ | GENERIC_WRITE) {
             Some(h) => (h, true),
             None => match Handle::open(&path, 0) {
                 Some(h) => (h, false),
@@ -218,7 +186,14 @@ pub fn scan() -> ScanResult {
             },
         };
         misses = 0;
-        match read_disk(index, &h.0, h.1, &volumes) {
+        let ctx = ReadCtx {
+            index,
+            rw,
+            opts,
+            previous,
+            volumes: &volumes,
+        };
+        match read_disk(&h, &ctx) {
             Some(d) => disks.push(d),
             None => errors.push(format!(
                 "PhysicalDrive{index}: could not read device descriptor"
@@ -232,7 +207,16 @@ pub fn scan() -> ScanResult {
     }
 }
 
-fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -> Option<Disk> {
+struct ReadCtx<'a> {
+    index: u32,
+    rw: bool,
+    opts: ScanOptions,
+    previous: Option<&'a ScanResult>,
+    volumes: &'a [(u32, u64, Volume)],
+}
+
+fn read_disk(h: &Handle, ctx: &ReadCtx) -> Option<Disk> {
+    let ReadCtx { index, rw, .. } = *ctx;
     // --- STORAGE_DEVICE_DESCRIPTOR ---
     let mut buf = vec![0u8; 4096];
     let n = h.query_property(STORAGE_DEVICE_PROPERTY, &mut buf)?;
@@ -283,6 +267,31 @@ fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -
         size_bytes = u64_at(&geo, 24);
     }
 
+    let is_ata =
+        bus_type != BUS_TYPE_NVME && (matches!(bus_type, BUS_TYPE_SATA | BUS_TYPE_ATA) || rw);
+
+    // --- standby: keep the previous reading instead of spinning the drive up ---
+    // Only on refreshes (there must be an earlier reading of this disk) and only
+    // when the caller did not explicitly ask to wake drives.
+    if is_ata
+        && rw
+        && !ctx.opts.wake_sleeping
+        && let Some(prev) = ctx.previous.and_then(|p| {
+            p.disks
+                .iter()
+                .find(|d| d.index == index && d.size_bytes == size_bytes)
+        })
+        && check_power_mode(h) == Some(PowerMode::Standby)
+    {
+        let mut d = prev.clone();
+        d.asleep = true;
+        // Partition layout and volume usage are served from OS caches.
+        let (style, partitions) = read_layout(h, index, ctx.volumes);
+        d.partition_style = style;
+        d.partitions = partitions;
+        return Some(d);
+    }
+
     // --- temperature ---
     let mut temperature = read_temperature(h);
 
@@ -313,20 +322,18 @@ fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -
             .and_then(|b| nvme::parse_health_log(&b))
         {
             Some(log) => {
-                if temperature.current_c.is_none() && log.temperature_c != 0 {
-                    temperature.current_c = Some(log.temperature_c);
-                }
+                temperature.current_c = temperature.current_c.or(log.temperature_c);
                 smart = Some(SmartData::Nvme(log));
             }
             None => smart_error = Some(not_available_reason(rw)),
         }
         media = MediaKind::Ssd;
-    } else if matches!(bus_type, BUS_TYPE_SATA | BUS_TYPE_ATA) || rw {
+    } else if is_ata {
         if !rw {
             smart_error = Some(not_available_reason(false));
         } else {
             let target = u8::try_from(index).unwrap_or(0);
-            if let Some(id) = ata_read(h, target, 0xEC, 0) {
+            if let Some(id) = ata_read(h, target, ATA_IDENTIFY_DEVICE, 0) {
                 let id = ata::parse_identify(&id);
                 if !id.model.is_empty() {
                     model = id.model;
@@ -346,9 +353,9 @@ fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -
                 transfer_mode = id.transfer_mode;
                 features.extend(id.features);
             }
-            match ata_read(h, target, 0xB0, 0xD0) {
+            match ata_read(h, target, ATA_SMART, SMART_READ_DATA) {
                 Some(values) => {
-                    let thresholds = ata_read(h, target, 0xB0, 0xD1);
+                    let thresholds = ata_read(h, target, ATA_SMART, SMART_READ_THRESHOLDS);
                     let attributes = ata::parse_attributes(&values, thresholds.as_ref());
                     let status_ok = smart_return_status(h, target);
                     if temperature.current_c.is_none() {
@@ -363,26 +370,23 @@ fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -
                     });
                 }
                 None => {
-                    smart_error = Some(if bus_type == 7 {
-                        "S.M.A.R.T. is not available through this USB bridge".into()
+                    smart_error = Some(if bus_type == BUS_TYPE_USB {
+                        SmartUnavailable::UsbBridge
                     } else {
-                        "Drive did not return S.M.A.R.T. data".into()
+                        SmartUnavailable::NoData
                     })
                 }
             }
         }
     } else {
-        smart_error = Some(format!(
-            "S.M.A.R.T. is not supported on {} devices",
-            bus_name(bus_type)
-        ));
+        smart_error = Some(SmartUnavailable::Unsupported(bus_name(bus_type)));
     }
     if trim && !features.contains(&"TRIM") {
         features.push("TRIM");
     }
 
     // --- partitions ---
-    let (partition_style, partitions) = read_layout(h, index, volumes);
+    let (partition_style, partitions) = read_layout(h, index, ctx.volumes);
 
     let health = health::evaluate(smart.as_ref(), media, &temperature);
     Some(Disk {
@@ -405,43 +409,24 @@ fn read_disk(index: u32, h: &Handle, rw: bool, volumes: &[(u32, u64, Volume)]) -
         smart,
         smart_error,
         health,
+        asleep: false,
     })
 }
 
-fn not_available_reason(rw: bool) -> String {
+fn not_available_reason(rw: bool) -> SmartUnavailable {
     if rw {
-        "Drive did not return S.M.A.R.T. data".into()
+        SmartUnavailable::NoData
     } else {
-        "Administrator rights are required to read S.M.A.R.T. data".into()
+        SmartUnavailable::NeedsAdmin
     }
 }
 
 fn read_temperature(h: &Handle) -> Temperature {
     let mut b = [0u8; 512];
-    let mut t = Temperature::default();
-    let Some(n) = h.query_property(STORAGE_DEVICE_TEMPERATURE_PROPERTY, &mut b) else {
-        return t;
-    };
-    if n < 24 {
-        return t;
+    match h.query_property(STORAGE_DEVICE_TEMPERATURE_PROPERTY, &mut b) {
+        Some(n) => parse_temperature_descriptor(&b[..n.min(b.len())]),
+        None => Temperature::default(),
     }
-    let crit = u16_at(&b, 8) as i16;
-    let warn = u16_at(&b, 10) as i16;
-    let count = u16_at(&b, 12) as usize;
-    if crit > 0 {
-        t.critical_c = Some(crit as i32);
-    }
-    if warn > 0 {
-        t.warning_c = Some(warn as i32);
-    }
-    // First STORAGE_TEMPERATURE_INFO entry (index 0 = composite / device temperature).
-    if count > 0 && n >= 24 + 16 {
-        let temp = u16_at(&b, 26) as i16;
-        if temp > -60 && temp < 150 && temp != 0 {
-            t.current_c = Some(temp as i32);
-        }
-    }
-    t
 }
 
 /// Query NVMe data through STORAGE_PROTOCOL_SPECIFIC_DATA (stornvme.sys).
@@ -467,26 +452,14 @@ fn nvme_query(
         buf[p + 12..p + 16].copy_from_slice(&sub_value.to_le_bytes());
         buf[p + 16..p + 20].copy_from_slice(&(PSD as u32).to_le_bytes());
         buf[p + 20..p + 24].copy_from_slice(&(len as u32).to_le_bytes());
-        if data_type == NVME_DATA_TYPE_LOG_PAGE {
-            // ProtocolDataRequestSubValue2 (NSID high) left 0; global log page.
-            buf[p + 28..p + 32].copy_from_slice(&0u32.to_le_bytes());
-        }
+        // Remaining fields (SubValue2..4) stay 0: global log page / controller identify.
         let Some(n) = h.ioctl_inplace(IOCTL_STORAGE_QUERY_PROPERTY, &mut buf) else {
             continue;
         };
         // Output: STORAGE_PROTOCOL_DATA_DESCRIPTOR { Version, Size, ProtocolSpecificData }
-        if n < HDR + PSD {
-            continue;
+        if let Some(data) = protocol_data_payload(&buf, n, len) {
+            return Some(data);
         }
-        let off = u32_at(&buf, HDR + 16) as usize;
-        let dlen = u32_at(&buf, HDR + 20) as usize;
-        let start = HDR + off;
-        if dlen == 0 || start + dlen.min(len) > buf.len() {
-            continue;
-        }
-        let mut data = buf[start..start + dlen.min(len)].to_vec();
-        data.resize(len, 0);
-        return Some(data);
     }
     None
 }
@@ -497,15 +470,19 @@ fn ata_read(h: &Handle, target: u8, command: u8, feature: u8) -> Option<[u8; 512
     smart_rcv(h, target, command, feature).or_else(|| ata_pass_through(h, command, feature))
 }
 
-fn ide_regs(command: u8, feature: u8, target: u8) -> [u8; 8] {
-    let smart = command == 0xB0;
+/// IDEREGS / task file: features, sector count, sector number, cyl low, cyl high,
+/// device/head, command, reserved. A handle to `\\.\PhysicalDriveN` already
+/// addresses one device, so the device register is always 0xA0 (never the
+/// legacy "slave" bit, which some drivers honour and then fail the command).
+fn ide_regs(command: u8, feature: u8) -> [u8; 8] {
+    let smart = command == ATA_SMART;
     [
         feature,
         1,
         1,
         if smart { 0x4F } else { 0 },
         if smart { 0xC2 } else { 0 },
-        0xA0 | ((target & 1) << 4),
+        0xA0,
         command,
         0,
     ]
@@ -515,7 +492,7 @@ fn smart_rcv(h: &Handle, target: u8, command: u8, feature: u8) -> Option<[u8; 51
     // SENDCMDINPARAMS (packed): cBufferSize u32, IDEREGS[8], bDriveNumber, bReserved[3], dwReserved[4]
     let mut input = [0u8; 32];
     input[0..4].copy_from_slice(&512u32.to_le_bytes());
-    input[4..12].copy_from_slice(&ide_regs(command, feature, target));
+    input[4..12].copy_from_slice(&ide_regs(command, feature));
     input[12] = target;
     // SENDCMDOUTPARAMS: cBufferSize u32, DRIVERSTATUS[12], bBuffer[512]
     let mut out = [0u8; 16 + 512];
@@ -528,147 +505,103 @@ fn smart_rcv(h: &Handle, target: u8, command: u8, feature: u8) -> Option<[u8; 51
     (r.iter().any(|&b| b != 0)).then_some(r)
 }
 
+/// Fill an ATA_PASS_THROUGH_EX header (x64 layout, 48 bytes).
+fn ata_pt_header(buf: &mut [u8], flags: u16, data_len: u32, tf: [u8; 8]) {
+    buf[0..2].copy_from_slice(&(ATA_PT_HDR as u16).to_le_bytes()); // Length
+    buf[2..4].copy_from_slice(&flags.to_le_bytes()); // AtaFlags
+    buf[8..12].copy_from_slice(&data_len.to_le_bytes()); // DataTransferLength
+    buf[12..16].copy_from_slice(&5u32.to_le_bytes()); // TimeOutValue (s)
+    if data_len > 0 {
+        buf[24..32].copy_from_slice(&(ATA_PT_HDR as u64).to_le_bytes()); // DataBufferOffset
+    }
+    buf[40..48].copy_from_slice(&tf); // CurrentTaskFile
+}
+
 fn ata_pass_through(h: &Handle, command: u8, feature: u8) -> Option<[u8; 512]> {
-    // ATA_PASS_THROUGH_EX (x64) is 48 bytes; data follows at offset 48.
-    const HDR: usize = 48;
-    let mut buf = vec![0u8; HDR + 512];
-    buf[0..2].copy_from_slice(&(HDR as u16).to_le_bytes()); // Length
-    buf[2..4].copy_from_slice(&(0x01u16 | 0x02).to_le_bytes()); // DRDY_REQUIRED | DATA_IN
-    buf[8..12].copy_from_slice(&512u32.to_le_bytes()); // DataTransferLength
-    buf[12..16].copy_from_slice(&5u32.to_le_bytes()); // TimeOutValue
-    buf[24..32].copy_from_slice(&(HDR as u64).to_le_bytes()); // DataBufferOffset
-    let mut tf = ide_regs(command, feature, 0);
-    tf[5] = 0xA0; // device register
-    buf[40..48].copy_from_slice(&tf);
+    let mut buf = vec![0u8; ATA_PT_HDR + 512];
+    ata_pt_header(
+        &mut buf,
+        ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_DATA_IN,
+        512,
+        ide_regs(command, feature),
+    );
     let n = h.ioctl_inplace(IOCTL_ATA_PASS_THROUGH, &mut buf)?;
     // Status register (CurrentTaskFile[6]) bit 0 = ERR.
-    if n < HDR || buf[46] & 0x01 != 0 {
+    if n < ATA_PT_HDR || buf[46] & 0x01 != 0 {
         return None;
     }
     let mut r = [0u8; 512];
-    r.copy_from_slice(&buf[HDR..HDR + 512]);
+    r.copy_from_slice(&buf[ATA_PT_HDR..ATA_PT_HDR + 512]);
     (r.iter().any(|&b| b != 0)).then_some(r)
 }
 
+/// Non-data ATA command through ATA pass-through; returns the output task file.
+/// Rejects results whose status register shows BSY or ERR - this also catches
+/// drivers that hand the input registers back unchanged (the command opcodes
+/// used here all have bit 7 set, which reads as BSY).
+fn ata_non_data(h: &Handle, tf: [u8; 8]) -> Option<[u8; 8]> {
+    let mut buf = [0u8; ATA_PT_HDR];
+    ata_pt_header(&mut buf, ATA_FLAGS_DRDY_REQUIRED, 0, tf);
+    let n = h.ioctl_inplace(IOCTL_ATA_PASS_THROUGH, &mut buf)?;
+    let status = buf[46];
+    if n < ATA_PT_HDR || status & 0x81 != 0 {
+        return None;
+    }
+    buf[40..48].try_into().ok()
+}
+
 fn smart_return_status(h: &Handle, target: u8) -> Option<bool> {
-    let mut input = [0u8; 32];
-    input[4..12].copy_from_slice(&ide_regs(0xB0, 0xDA, target));
-    input[12] = target;
-    let mut out = [0u8; 16 + 8];
-    h.ioctl(SMART_SEND_DRIVE_COMMAND, &input, &mut out)?;
-    // Returned IDEREGS: cylinder low/high at bBuffer[3], [4].
-    match (out[16 + 3], out[16 + 4]) {
+    let decode = |lo: u8, hi: u8| match (lo, hi) {
         (0x4F, 0xC2) => Some(true),
         (0xF4, 0x2C) => Some(false),
         _ => None,
-    }
-}
-
-fn guid_string(b: &[u8]) -> String {
-    format!(
-        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        u32_at(b, 0),
-        u16_at(b, 4),
-        u16_at(b, 6),
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
-}
-
-fn gpt_type_name(guid: &str) -> Option<&'static str> {
-    Some(match guid {
-        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => "EFI System",
-        "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" => "Microsoft Reserved",
-        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => "Basic Data",
-        "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => "Windows Recovery",
-        "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3" => "LDM Metadata",
-        "AF9B60A0-1431-4F62-BC68-3311714A69AD" => "LDM Data",
-        "E75CAF8F-F680-4CEE-AFA3-B001E56EFC2D" => "Storage Spaces",
-        "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux Filesystem",
-        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux Swap",
-        _ => return None,
+    };
+    let mut input = [0u8; 32];
+    input[4..12].copy_from_slice(&ide_regs(ATA_SMART, SMART_RETURN_STATUS));
+    input[12] = target;
+    let mut out = [0u8; 16 + 8];
+    // Returned IDEREGS: cylinder low/high at bBuffer[3], [4].
+    let legacy = h
+        .ioctl(SMART_SEND_DRIVE_COMMAND, &input, &mut out)
+        .and_then(|_| decode(out[16 + 3], out[16 + 4]));
+    legacy.or_else(|| {
+        let tf = ata_non_data(h, ide_regs(ATA_SMART, SMART_RETURN_STATUS))?;
+        decode(tf[3], tf[4])
     })
 }
 
-fn mbr_type_name(t: u8) -> &'static str {
-    match t {
-        0x01 | 0x04 | 0x06 | 0x0E => "FAT",
-        0x07 => "NTFS/exFAT",
-        0x0B | 0x0C => "FAT32",
-        0x05 | 0x0F => "Extended",
-        0x27 => "Windows Recovery",
-        0x82 => "Linux Swap",
-        0x83 => "Linux",
-        0xEE => "GPT Protective",
-        _ => "Unknown",
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum PowerMode {
+    Standby,
+    Active,
+}
+
+/// ATA CHECK POWER MODE. `None` when the drive/driver cannot answer, in which
+/// case callers must assume the drive is awake.
+fn check_power_mode(h: &Handle) -> Option<PowerMode> {
+    // Sector count is pre-set to 0xFF ("active") so a driver that does not
+    // return registers can never make an awake drive look asleep.
+    let tf = ata_non_data(h, [0, 0xFF, 0, 0, 0, 0xA0, ATA_CHECK_POWER_MODE, 0])?;
+    Some(match tf[1] {
+        0x00 | 0x01 => PowerMode::Standby,
+        _ => PowerMode::Active,
+    })
 }
 
 fn read_layout(h: &Handle, index: u32, volumes: &[(u32, u64, Volume)]) -> (String, Vec<Partition>) {
     let mut buf = vec![0u8; 48 + 144 * 128];
-    let Some(n) = h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf) else {
+    let Some((style, mut parts)) = h
+        .ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf)
+        .and_then(|n| parse_drive_layout(&buf, n))
+    else {
         return ("Unknown".into(), Vec::new());
     };
-    if n < 48 {
-        return ("Unknown".into(), Vec::new());
-    }
-    let style = match u32_at(&buf, 0) {
-        0 => "MBR",
-        1 => "GPT",
-        _ => "RAW",
-    };
-    let count = u32_at(&buf, 4) as usize;
-    let mut parts = Vec::new();
-    for i in 0..count {
-        let p = 48 + i * 144;
-        if p + 144 > n {
-            break;
-        }
-        let e = &buf[p..p + 144];
-        let pstyle = u32_at(e, 0);
-        let offset = u64_at(e, 8);
-        let length = u64_at(e, 16);
-        let number = u32_at(e, 24);
-        if length == 0 {
-            continue;
-        }
-        let (kind, name) = if pstyle == 1 {
-            let ty = guid_string(&e[32..48]);
-            let name_u16: Vec<u16> = (0..36)
-                .map(|k| u16_at(e, 72 + k * 2))
-                .take_while(|&c| c != 0)
-                .collect();
-            (
-                gpt_type_name(&ty).map(str::to_string).unwrap_or(ty),
-                String::from_utf16_lossy(&name_u16),
-            )
-        } else {
-            let t = e[32];
-            if t == 0 {
-                continue;
-            }
-            (format!("{} (0x{t:02X})", mbr_type_name(t)), String::new())
-        };
-        let volume = volumes
+    for p in &mut parts {
+        p.volume = volumes
             .iter()
-            .find(|(disk, off, _)| *disk == index && *off == offset)
+            .find(|(disk, off, _)| *disk == index && *off == p.offset)
             .map(|(_, _, v)| v.clone());
-        parts.push(Partition {
-            number,
-            offset,
-            length,
-            kind,
-            name,
-            volume,
-        });
     }
-    parts.sort_by_key(|p| p.offset);
     (style.into(), parts)
 }
 
@@ -681,10 +614,7 @@ fn enumerate_volumes() -> Vec<(u32, u64, Volume)> {
             continue;
         }
         let letter = (b'A' + i as u8) as char;
-        let root: Vec<u16> = format!("{letter}:\\")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let root = wide(format!("{letter}:\\").as_ref());
         let ty = unsafe { GetDriveTypeW(root.as_ptr()) };
         // DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3
         if ty != 2 && ty != 3 {
@@ -694,14 +624,12 @@ fn enumerate_volumes() -> Vec<(u32, u64, Volume)> {
             continue;
         };
         let mut ext = [0u8; 8 + 24 * 8];
-        let Some(n) = h.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut ext) else {
+        let Some((disk, offset)) = h
+            .ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut ext)
+            .and_then(|n| first_disk_extent(&ext, n))
+        else {
             continue;
         };
-        if n < 32 {
-            continue;
-        }
-        let disk = u32_at(&ext, 8);
-        let offset = u64_at(&ext, 16);
 
         let mut label = [0u16; 261];
         let mut fs = [0u16; 261];

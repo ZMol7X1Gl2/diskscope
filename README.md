@@ -12,7 +12,9 @@ A fast, native disk health and S.M.A.R.T. viewer for Windows, written in Rust wi
 - **SATA / ATA**: full S.M.A.R.T. attribute table (current / worst / threshold / raw), overall SMART status, IDENTIFY data (link speed, RPM, NCQ, TRIM, …)
 - Power-on hours, power cycles, host reads/writes, unsafe shutdowns, media errors
 - Partition map with drive letters, file systems and free space
-- Auto-refresh every 30 s, one-click **Copy report**, and a `--report` CLI mode
+- Auto-refresh (30 s / 1 min / 5 min / off) that leaves hard drives in standby
+  asleep instead of spinning them up; **Refresh** (F5) reads them anyway
+- **Copy report** / **Save report…**, and a `--report` CLI mode for scripts
 
 All data is read directly from the drives with `DeviceIoControl` (storage
 property queries, NVMe protocol-specific queries, `SMART_RCV_DRIVE_DATA` and ATA
@@ -38,12 +40,27 @@ To check a download, compare the thumbprint shown under *Properties → Digital
 Signatures* with the one in [`signing/README.md`](signing/README.md), and/or
 compare its SHA-256 against `SHA256SUMS.txt` in the release.
 
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| F5 / Ctrl+R | Refresh (wakes drives in standby) |
+| ↑ / ↓ | Previous / next drive |
+| Ctrl+C | Copy report |
+| Ctrl+S | Save report… |
+
 ## Command line
 
 ```
-diskscope.exe            # open the GUI
-diskscope.exe --report   # print a plain-text report of every drive
+diskscope.exe              # open the GUI
+diskscope.exe --report     # print a plain-text report of every drive
+diskscope.exe --version
+diskscope.exe --help
 ```
+
+`--report` exits with `0` when every drive is Good, `1` when any drive needs
+attention (Caution) and `2` when any drive is failing (Bad), so it can be used
+from scripts or Task Scheduler.
 
 ## Building
 

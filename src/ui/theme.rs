@@ -48,17 +48,6 @@ pub fn health(level: HealthLevel) -> Rgba {
     }
 }
 
-pub fn temperature_level(c: i32, warning: Option<i32>) -> HealthLevel {
-    let warn = warning.filter(|&w| w > 30).unwrap_or(60);
-    if c >= warn {
-        HealthLevel::Bad
-    } else if c >= warn - 10 {
-        HealthLevel::Caution
-    } else {
-        HealthLevel::Good
-    }
-}
-
 /// Fill colour for a volume usage bar.
 pub fn usage(fraction: f32) -> Rgba {
     if fraction >= 0.95 {

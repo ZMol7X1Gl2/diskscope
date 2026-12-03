@@ -3,6 +3,7 @@
 pub mod ata;
 pub mod health;
 pub mod nvme;
+pub mod parse;
 #[cfg(windows)]
 mod win;
 
@@ -88,7 +89,7 @@ impl SmartAttribute {
 #[derive(Clone, Debug, Default)]
 pub struct NvmeHealthLog {
     pub critical_warning: u8,
-    pub temperature_c: i32,
+    pub temperature_c: Option<i32>,
     pub available_spare: u8,
     pub spare_threshold: u8,
     pub percent_used: u8,
@@ -105,6 +106,32 @@ pub struct NvmeHealthLog {
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
     pub temp_sensors_c: Vec<i32>,
+}
+
+/// Why S.M.A.R.T. data could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmartUnavailable {
+    NeedsAdmin,
+    UsbBridge,
+    NoData,
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for SmartUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SmartUnavailable::NeedsAdmin => {
+                f.write_str("Administrator rights are required to read S.M.A.R.T. data")
+            }
+            SmartUnavailable::UsbBridge => {
+                f.write_str("S.M.A.R.T. is not available through this USB bridge")
+            }
+            SmartUnavailable::NoData => f.write_str("Drive did not return S.M.A.R.T. data"),
+            SmartUnavailable::Unsupported(bus) => {
+                write!(f, "S.M.A.R.T. is not supported on {bus} devices")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +170,37 @@ pub struct Temperature {
     pub critical_c: Option<i32>,
 }
 
+/// Limits used when the drive does not report its own.
+pub const FALLBACK_WARNING_C: i32 = 55;
+pub const FALLBACK_CRITICAL_C: i32 = 70;
+
+impl Temperature {
+    /// Effective (warning, critical) limits: the drive's own when plausible,
+    /// otherwise conservative defaults.
+    pub fn limits(&self) -> (i32, i32) {
+        let sane = |v: Option<i32>| v.filter(|&t| t > 30 && t < 150);
+        let crit = sane(self.critical_c).unwrap_or(FALLBACK_CRITICAL_C);
+        let warn = sane(self.warning_c)
+            .filter(|&w| w <= crit)
+            .unwrap_or(FALLBACK_WARNING_C.min(crit));
+        (warn, crit)
+    }
+
+    /// Good below the warning limit, Caution from warning, Bad from critical.
+    /// This single rule drives both the colours and the health verdict.
+    pub fn level(&self) -> Option<HealthLevel> {
+        let cur = self.current_c?;
+        let (warn, crit) = self.limits();
+        Some(if cur >= crit {
+            HealthLevel::Bad
+        } else if cur >= warn {
+            HealthLevel::Caution
+        } else {
+            HealthLevel::Good
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Disk {
     pub index: u32,
@@ -163,8 +221,11 @@ pub struct Disk {
     pub temperature: Temperature,
     pub smart: Option<SmartData>,
     /// Why SMART data is missing, when it is.
-    pub smart_error: Option<String>,
+    pub smart_error: Option<SmartUnavailable>,
     pub health: Health,
+    /// The drive was in standby, so SMART/temperature were not read again to
+    /// avoid spinning it up; the values shown come from the previous scan.
+    pub asleep: bool,
 }
 
 impl Disk {
@@ -226,13 +287,21 @@ pub struct ScanResult {
     pub errors: Vec<String>,
 }
 
-pub fn scan() -> ScanResult {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanOptions {
+    /// Read SMART data even from drives that are in standby (spinning them up).
+    /// Without this, sleeping drives keep the readings from `previous`.
+    pub wake_sleeping: bool,
+}
+
+pub fn scan(opts: ScanOptions, previous: Option<&ScanResult>) -> ScanResult {
     #[cfg(windows)]
     {
-        win::scan()
+        win::scan(opts, previous)
     }
     #[cfg(not(windows))]
     {
+        let _ = (opts, previous);
         ScanResult {
             disks: Vec::new(),
             elevated: false,
@@ -293,9 +362,160 @@ pub fn format_hours(hours: u64) -> String {
     }
 }
 
+pub fn group_digits(v: u128) -> String {
+    let s = v.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn temp_str(t: Option<i32>) -> String {
+    t.map_or("—".into(), |t| format!("{t} °C"))
+}
+
+/// Rows of the NVMe SMART / Health Information log, shared by the GUI table and
+/// the text report. The level, when present, colours the row.
+pub fn nvme_rows(n: &NvmeHealthLog) -> Vec<(&'static str, String, Option<HealthLevel>)> {
+    let ok_if = |good: bool, bad: HealthLevel| Some(if good { HealthLevel::Good } else { bad });
+    let units = |u: u128| format!("{} ({})", group_digits(u), format_bytes(u * 512_000));
+    let mut rows = vec![
+        (
+            "Critical warning",
+            format!("0x{:02X}", n.critical_warning),
+            ok_if(n.critical_warning == 0, HealthLevel::Bad),
+        ),
+        ("Composite temperature", temp_str(n.temperature_c), None),
+        (
+            "Available spare",
+            format!("{}%", n.available_spare),
+            ok_if(n.available_spare >= n.spare_threshold, HealthLevel::Bad),
+        ),
+        (
+            "Available spare threshold",
+            format!("{}%", n.spare_threshold),
+            None,
+        ),
+        (
+            "Percentage used",
+            format!("{}%", n.percent_used),
+            ok_if(n.percent_used < 90, HealthLevel::Caution),
+        ),
+        ("Data units read", units(n.data_units_read), None),
+        ("Data units written", units(n.data_units_written), None),
+        (
+            "Host read commands",
+            group_digits(n.host_read_commands),
+            None,
+        ),
+        (
+            "Host write commands",
+            group_digits(n.host_write_commands),
+            None,
+        ),
+        (
+            "Controller busy time",
+            format!("{} min", group_digits(n.controller_busy_minutes)),
+            None,
+        ),
+        ("Power cycles", group_digits(n.power_cycles), None),
+        (
+            "Power-on hours",
+            format_hours(n.power_on_hours as u64),
+            None,
+        ),
+        ("Unsafe shutdowns", group_digits(n.unsafe_shutdowns), None),
+        (
+            "Media and data integrity errors",
+            group_digits(n.media_errors),
+            ok_if(n.media_errors == 0, HealthLevel::Caution),
+        ),
+        (
+            "Error information log entries",
+            group_digits(n.error_log_entries),
+            None,
+        ),
+        (
+            "Warning temperature time",
+            format!("{} min", n.warning_temp_minutes),
+            None,
+        ),
+        (
+            "Critical temperature time",
+            format!("{} min", n.critical_temp_minutes),
+            None,
+        ),
+    ];
+    const SENSORS: [&str; 8] = [
+        "Temperature sensor 1",
+        "Temperature sensor 2",
+        "Temperature sensor 3",
+        "Temperature sensor 4",
+        "Temperature sensor 5",
+        "Temperature sensor 6",
+        "Temperature sensor 7",
+        "Temperature sensor 8",
+    ];
+    for (name, t) in SENSORS.iter().zip(&n.temp_sensors_c) {
+        rows.push((name, format!("{t} °C"), None));
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_digits() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(1_000), "1,000");
+        assert_eq!(group_digits(164_244_174), "164,244,174");
+    }
+
+    #[test]
+    fn temperature_limits_and_levels() {
+        let t = |cur, warn, crit| Temperature {
+            current_c: Some(cur),
+            warning_c: warn,
+            critical_c: crit,
+        };
+        // Drive-reported limits win.
+        assert_eq!(t(40, Some(83), Some(85)).limits(), (83, 85));
+        assert_eq!(
+            t(84, Some(83), Some(85)).level(),
+            Some(HealthLevel::Caution)
+        );
+        assert_eq!(t(85, Some(83), Some(85)).level(), Some(HealthLevel::Bad));
+        // Missing or implausible limits fall back to defaults.
+        assert_eq!(t(40, None, None).limits(), (55, 70));
+        assert_eq!(t(40, Some(0), Some(-1)).limits(), (55, 70));
+        assert_eq!(t(54, None, None).level(), Some(HealthLevel::Good));
+        assert_eq!(t(55, None, None).level(), Some(HealthLevel::Caution));
+        // Warning above critical is ignored.
+        assert_eq!(t(40, Some(90), Some(60)).limits(), (55, 60));
+        assert_eq!(Temperature::default().level(), None);
+    }
+
+    #[test]
+    fn nvme_rows_handle_missing_temperature() {
+        let log = NvmeHealthLog {
+            temp_sensors_c: vec![41, 52],
+            ..Default::default()
+        };
+        let rows = nvme_rows(&log);
+        let temp = rows
+            .iter()
+            .find(|r| r.0 == "Composite temperature")
+            .unwrap();
+        assert_eq!(temp.1, "—");
+        assert_eq!(rows.last().unwrap().0, "Temperature sensor 2");
+    }
 
     #[test]
     fn formats_bytes() {

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::disk::{Disk, ScanResult, SmartData, format_bytes, format_hours};
+use crate::disk::{Disk, ScanResult, SmartData, format_bytes, format_hours, nvme_rows};
 
 pub fn render(scan: &ScanResult) -> String {
     let mut s = String::new();
@@ -34,8 +34,15 @@ pub fn disk(s: &mut String, d: &Disk) {
     for r in &d.health.reasons {
         kv("", format!("- {r}"));
     }
+    if d.asleep {
+        kv("Power state", "standby (showing the last reading)".into());
+    }
     if let Some(t) = d.temperature.current_c {
-        kv("Temperature", format!("{t} °C"));
+        let (warn, crit) = d.temperature.limits();
+        kv(
+            "Temperature",
+            format!("{t} °C (warning {warn} °C, critical {crit} °C)"),
+        );
     }
     kv("Serial", d.serial.clone());
     kv("Firmware", d.firmware.clone());
@@ -64,6 +71,9 @@ pub fn disk(s: &mut String, d: &Disk) {
     if let Some(c) = d.power_cycles() {
         kv("Power cycles", c.to_string());
     }
+    if let Some(u) = d.unsafe_shutdowns() {
+        kv("Unsafe shutdowns", u.to_string());
+    }
     let (r, w) = d.host_io_bytes();
     if let Some(r) = r {
         kv("Host reads", format_bytes(r));
@@ -72,7 +82,7 @@ pub fn disk(s: &mut String, d: &Disk) {
         kv("Host writes", format_bytes(w));
     }
     if let Some(e) = &d.smart_error {
-        kv("S.M.A.R.T.", e.clone());
+        kv("S.M.A.R.T.", e.to_string());
     }
 
     for p in &d.partitions {
@@ -137,51 +147,104 @@ pub fn disk(s: &mut String, d: &Disk) {
         }
         Some(SmartData::Nvme(n)) => {
             let _ = writeln!(s, "\n  NVMe SMART/Health log");
-            let rows: [(&str, String); 16] = [
-                ("Critical warning", format!("0x{:02X}", n.critical_warning)),
-                ("Composite temperature", format!("{} °C", n.temperature_c)),
-                ("Available spare", format!("{}%", n.available_spare)),
-                ("Spare threshold", format!("{}%", n.spare_threshold)),
-                ("Percentage used", format!("{}%", n.percent_used)),
-                (
-                    "Data units read",
-                    format!(
-                        "{} ({})",
-                        n.data_units_read,
-                        format_bytes(n.data_units_read * 512_000)
-                    ),
-                ),
-                (
-                    "Data units written",
-                    format!(
-                        "{} ({})",
-                        n.data_units_written,
-                        format_bytes(n.data_units_written * 512_000)
-                    ),
-                ),
-                ("Host read commands", n.host_read_commands.to_string()),
-                ("Host write commands", n.host_write_commands.to_string()),
-                (
-                    "Controller busy time",
-                    format!("{} min", n.controller_busy_minutes),
-                ),
-                ("Power cycles", n.power_cycles.to_string()),
-                ("Power-on hours", n.power_on_hours.to_string()),
-                ("Unsafe shutdowns", n.unsafe_shutdowns.to_string()),
-                ("Media errors", n.media_errors.to_string()),
-                ("Error log entries", n.error_log_entries.to_string()),
-                (
-                    "Warning/critical temp time",
-                    format!(
-                        "{} / {} min",
-                        n.warning_temp_minutes, n.critical_temp_minutes
-                    ),
-                ),
-            ];
-            for (k, v) in rows {
-                let _ = writeln!(s, "  {k:<28} {v}");
+            let rows = nvme_rows(n);
+            for (k, v, _) in rows {
+                let _ = writeln!(s, "  {k:<32} {v}");
             }
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::disk::{
+        Health, HealthLevel, MediaKind, NvmeHealthLog, Partition, SmartUnavailable, Temperature,
+        Volume,
+    };
+
+    pub fn sample_disk() -> Disk {
+        Disk {
+            index: 0,
+            model: "KINGSTON SKC3000S1024G".into(),
+            vendor: String::new(),
+            serial: "50026B76860BA61B".into(),
+            firmware: "EIFK31.6".into(),
+            bus: "NVMe".into(),
+            media: MediaKind::Ssd,
+            removable: false,
+            size_bytes: 1_024_209_543_168,
+            bytes_per_sector: 512,
+            rotation_rpm: None,
+            transfer_mode: Some("NVMe 1.4".into()),
+            features: vec!["S.M.A.R.T.", "TRIM"],
+            partition_style: "GPT".into(),
+            partitions: vec![Partition {
+                number: 1,
+                offset: 1_048_576,
+                length: 1_000_000_000_000,
+                kind: "Basic Data".into(),
+                name: "Basic data partition".into(),
+                volume: Some(Volume {
+                    letter: 'C',
+                    label: "System".into(),
+                    file_system: "NTFS".into(),
+                    total_bytes: 1_000_000_000_000,
+                    free_bytes: 400_000_000_000,
+                }),
+            }],
+            temperature: Temperature {
+                current_c: Some(41),
+                warning_c: Some(83),
+                critical_c: Some(85),
+            },
+            smart: Some(SmartData::Nvme(NvmeHealthLog {
+                temperature_c: Some(41),
+                available_spare: 100,
+                spare_threshold: 10,
+                percent_used: 3,
+                data_units_written: 20_000_000,
+                power_on_hours: 1_500,
+                ..Default::default()
+            })),
+            smart_error: None,
+            health: Health {
+                level: HealthLevel::Good,
+                life_percent: Some(97),
+                reasons: Vec::new(),
+            },
+            asleep: false,
+        }
+    }
+
+    #[test]
+    fn renders_nvme_disk() {
+        let scan = ScanResult {
+            disks: vec![sample_disk()],
+            elevated: true,
+            errors: Vec::new(),
+        };
+        let r = render(&scan);
+        assert!(r.contains(" Disk 0: KINGSTON SKC3000S1024G"));
+        assert!(r.contains("Health                 Good (97%)"));
+        assert!(r.contains("Temperature            41 °C (warning 83 °C, critical 85 °C)"));
+        assert!(r.contains("Host writes            10.2 TB"));
+        assert!(r.contains(r#"Basic Data "Basic data partition" C: [NTFS] System"#));
+        assert!(r.contains("Data units written               20,000,000 (10.2 TB)"));
+        assert!(!r.contains("Power state"));
+    }
+
+    #[test]
+    fn renders_missing_smart_and_standby() {
+        let mut d = sample_disk();
+        d.smart = None;
+        d.smart_error = Some(SmartUnavailable::NeedsAdmin);
+        d.asleep = true;
+        let mut s = String::new();
+        disk(&mut s, &d);
+        assert!(s.contains("Administrator rights are required"));
+        assert!(s.contains("Power state            standby"));
+        assert!(!s.contains("NVMe SMART/Health log"));
     }
 }

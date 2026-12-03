@@ -5,21 +5,48 @@ mod theme;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight, Rgba,
-    SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    relative, size,
+    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight,
+    KeyBinding, Rgba, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, relative, size,
 };
 
 use crate::disk::{
-    self, Disk, HealthLevel, MediaKind, ScanResult, SmartAttribute, SmartData, format_bytes,
-    format_hours,
+    self, Disk, HealthLevel, MediaKind, ScanOptions, ScanResult, SmartAttribute, SmartData,
+    SmartUnavailable, format_bytes, group_digits, nvme_rows,
 };
 use theme::with_alpha;
 
-const AUTO_REFRESH: Duration = Duration::from_secs(30);
+actions!(
+    diskscope,
+    [Refresh, CopyReport, SaveReport, SelectNext, SelectPrevious]
+);
+
+/// Auto-refresh choices, cycled by the toolbar button. `None` = off.
+const REFRESH_INTERVALS: [Option<Duration>; 4] = [
+    Some(Duration::from_secs(30)),
+    Some(Duration::from_secs(60)),
+    Some(Duration::from_secs(300)),
+    None,
+];
+
+fn interval_label(i: Option<Duration>) -> String {
+    match i {
+        Some(d) if d.as_secs() >= 60 => format!("Auto: {} min", d.as_secs() / 60),
+        Some(d) => format!("Auto: {} s", d.as_secs()),
+        None => "Auto: off".into(),
+    }
+}
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("f5", Refresh, None),
+            KeyBinding::new("ctrl-r", Refresh, None),
+            KeyBinding::new("ctrl-c", CopyReport, None),
+            KeyBinding::new("ctrl-s", SaveReport, None),
+            KeyBinding::new("down", SelectNext, None),
+            KeyBinding::new("up", SelectPrevious, None),
+        ]);
         let bounds = Bounds::centered(None, size(px(1180.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -31,7 +58,11 @@ pub fn run() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(DiskScope::new),
+            |window, cx| {
+                let view = cx.new(DiskScope::new);
+                window.focus(&view.read(cx).focus_handle);
+                view
+            },
         )
         .unwrap();
         cx.on_window_closed(|cx| {
@@ -49,40 +80,69 @@ struct DiskScope {
     selected: usize,
     scanning: bool,
     last_scan: Option<Instant>,
-    copied: bool,
-    _auto_refresh: Task<()>,
+    /// Transient toolbar message ("Copied ✓", "Saved ✓", errors).
+    notice: Option<SharedString>,
+    interval: usize,
+    focus_handle: FocusHandle,
+    _auto_refresh: Option<Task<()>>,
+    _notice_timer: Option<Task<()>>,
 }
 
 impl DiskScope {
     fn new(cx: &mut Context<Self>) -> Self {
-        let auto = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTO_REFRESH).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let mut this = Self {
             scan: None,
             selected: 0,
             scanning: false,
             last_scan: None,
-            copied: false,
-            _auto_refresh: auto,
+            notice: None,
+            interval: 0,
+            focus_handle: cx.focus_handle(),
+            _auto_refresh: None,
+            _notice_timer: None,
         };
-        this.refresh(cx);
+        this.restart_auto_refresh(cx);
+        // The first scan reads every drive, even sleeping ones.
+        this.refresh(true, cx);
         this
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn restart_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        self._auto_refresh = REFRESH_INTERVALS[self.interval].map(|every| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(every).await;
+                    // Periodic refreshes leave drives in standby asleep.
+                    if this.update(cx, |this, cx| this.refresh(false, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+    }
+
+    fn cycle_interval(&mut self, cx: &mut Context<Self>) {
+        self.interval = (self.interval + 1) % REFRESH_INTERVALS.len();
+        self.restart_auto_refresh(cx);
+        cx.notify();
+    }
+
+    /// `wake`: also read drives that are in standby (spins them up).
+    fn refresh(&mut self, wake: bool, cx: &mut Context<Self>) {
         if self.scanning {
             return;
         }
         self.scanning = true;
         cx.notify();
+        let previous = self.scan.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { disk::scan() }).await;
+            let opts = ScanOptions {
+                wake_sleeping: wake,
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { disk::scan(opts, previous.as_ref()) })
+                .await;
             this.update(cx, |this, cx| {
                 // Keep the same physical disk selected across refreshes.
                 let prev = this
@@ -103,22 +163,56 @@ impl DiskScope {
         .detach();
     }
 
-    fn copy_report(&mut self, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else { return };
-        cx.write_to_clipboard(ClipboardItem::new_string(crate::report::render(scan)));
-        self.copied = true;
+    fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(text.into());
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
+        // Replacing the task cancels a previous timer, so rapid clicks don't
+        // clear the newest notice early.
+        self._notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
             this.update(cx, |this, cx| {
-                this.copied = false;
+                this.notice = None;
                 cx.notify();
             })
             .ok();
+        }));
+    }
+
+    fn copy_report(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = &self.scan else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(crate::report::render(scan)));
+        self.show_notice("Report copied ✓", cx);
+    }
+
+    fn save_report(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = &self.scan else { return };
+        let text = crate::report::render(scan);
+        let dir = std::env::var_os("USERPROFILE")
+            .map(|p| std::path::PathBuf::from(p).join("Documents"))
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&dir, Some("diskscope-report.txt"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let msg = match std::fs::write(&path, text) {
+                Ok(()) => "Report saved ✓".to_string(),
+                Err(e) => format!("Could not save report: {e}"),
+            };
+            this.update(cx, |this, cx| this.show_notice(msg, cx)).ok();
         })
         .detach();
+    }
+
+    fn select_offset(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.scan.as_ref().map_or(0, |s| s.disks.len());
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+        cx.notify();
     }
 
     // ------------------------------------------------------------------ toolbar
@@ -129,14 +223,12 @@ impl DiskScope {
             .as_ref()
             .map_or(disk::is_elevated(), |s| s.elevated);
         let count = self.scan.as_ref().map_or(0, |s| s.disks.len());
-        let status: SharedString = if self.scanning {
+        let status: SharedString = if let Some(n) = &self.notice {
+            n.clone()
+        } else if self.scanning {
             "Scanning…".into()
         } else if self.last_scan.is_some() {
-            format!(
-                "{count} drives · refreshes every {} s",
-                AUTO_REFRESH.as_secs()
-            )
-            .into()
+            format!("{count} drive{}", if count == 1 { "" } else { "s" }).into()
         } else {
             "".into()
         };
@@ -186,15 +278,19 @@ impl DiskScope {
             })
             .child(
                 button(
-                    "copy",
-                    if self.copied {
-                        "Copied ✓"
-                    } else {
-                        "Copy report"
-                    },
+                    "interval",
+                    &interval_label(REFRESH_INTERVALS[self.interval]),
                     false,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_report(cx))),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_interval(cx))),
+            )
+            .child(
+                button("save", "Save report…", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_report(cx))),
+            )
+            .child(
+                button("copy", "Copy report", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_report(cx))),
             )
             .child(
                 button(
@@ -206,7 +302,8 @@ impl DiskScope {
                     },
                     false,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                // A manual refresh wakes sleeping drives: the user asked for fresh data.
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(true, cx))),
             )
     }
 
@@ -300,14 +397,12 @@ impl DiskScope {
                                     .when_some(d.temperature.current_c, |el, t| {
                                         el.child(
                                             div()
-                                                .text_color(theme::health(
-                                                    theme::temperature_level(
-                                                        t,
-                                                        d.temperature.warning_c,
-                                                    ),
-                                                ))
+                                                .text_color(temperature_color(d))
                                                 .child(format!("{t} °C")),
                                         )
+                                    })
+                                    .when(d.asleep, |el| {
+                                        el.child(div().text_color(theme::faint()).child("Standby"))
                                     })
                                     .when_some(volume_letters(d), |el, l| {
                                         el.child(div().text_color(theme::faint()).child(l))
@@ -342,20 +437,19 @@ impl Render for DiskScope {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let elevated = self.scan.as_ref().is_none_or(|s| s.elevated);
         let needs_admin = self.scan.as_ref().is_some_and(|s| {
-            s.disks.iter().any(|d| {
-                d.smart.is_none()
-                    && d.smart_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("Administrator"))
-            })
+            s.disks
+                .iter()
+                .any(|d| d.smart_error == Some(SmartUnavailable::NeedsAdmin))
         });
-        let selected = self
-            .scan
-            .as_ref()
-            .and_then(|s| s.disks.get(self.selected))
-            .cloned();
+        let selected = self.scan.as_ref().and_then(|s| s.disks.get(self.selected));
 
         div()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(true, cx)))
+            .on_action(cx.listener(|this, _: &CopyReport, _, cx| this.copy_report(cx)))
+            .on_action(cx.listener(|this, _: &SaveReport, _, cx| this.save_report(cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_offset(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_offset(-1, cx)))
             .flex()
             .flex_col()
             .size_full()
@@ -389,7 +483,7 @@ impl Render for DiskScope {
                     .min_h(px(0.))
                     .child(self.render_sidebar(cx))
                     .child(match selected {
-                        Some(d) => self.render_detail(&d).into_any_element(),
+                        Some(d) => self.render_detail(d).into_any_element(),
                         None => div()
                             .flex()
                             .flex_1()
@@ -575,14 +669,11 @@ fn header(d: &Disk) -> impl IntoElement {
                 .child("TEMPERATURE"),
         )
         .child(match d.temperature.current_c {
-            Some(t) => {
-                let tc = theme::health(theme::temperature_level(t, d.temperature.warning_c));
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(tc)
-                    .child(format!("{t} °C"))
-            }
+            Some(t) => div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(temperature_color(d))
+                .child(format!("{t} °C")),
             None => div()
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
@@ -656,7 +747,20 @@ fn header(d: &Disk) -> impl IntoElement {
                     })),
             )
         })
-        .when_some(d.smart_error.clone(), |el, e| {
+        .when(d.asleep, |el| {
+            el.child(
+                card()
+                    .flex_row()
+                    .gap_2()
+                    .text_color(theme::muted())
+                    .child(div().text_color(theme::accent()).child("☾"))
+                    .child(
+                        "The drive is in standby, so it was not woken up to read it again. \
+                         Values shown are from the last reading; press Refresh (F5) to wake it.",
+                    ),
+            )
+        })
+        .when_some(d.smart_error.as_ref().map(|e| e.to_string()), |el, e| {
             el.child(
                 card()
                     .flex_row()
@@ -766,7 +870,7 @@ fn device_info(d: &Disk) -> impl IntoElement {
             format!(
                 "{} ({} bytes)",
                 format_bytes(d.size_bytes as u128),
-                group_digits(d.size_bytes)
+                group_digits(d.size_bytes as u128)
             ),
         ),
         ("Sector size", format!("{} bytes", d.bytes_per_sector)),
@@ -969,127 +1073,7 @@ fn smart_section(d: &Disk) -> impl IntoElement {
                 .into_any_element()
         }
         Some(SmartData::Nvme(n)) => {
-            let rows: Vec<(&str, String, Option<HealthLevel>)> = vec![
-                (
-                    "Critical warning",
-                    format!("0x{:02X}", n.critical_warning),
-                    Some(if n.critical_warning == 0 {
-                        HealthLevel::Good
-                    } else {
-                        HealthLevel::Bad
-                    }),
-                ),
-                (
-                    "Composite temperature",
-                    format!("{} °C", n.temperature_c),
-                    None,
-                ),
-                (
-                    "Available spare",
-                    format!("{}%", n.available_spare),
-                    Some(if n.available_spare >= n.spare_threshold {
-                        HealthLevel::Good
-                    } else {
-                        HealthLevel::Bad
-                    }),
-                ),
-                (
-                    "Available spare threshold",
-                    format!("{}%", n.spare_threshold),
-                    None,
-                ),
-                (
-                    "Percentage used",
-                    format!("{}%", n.percent_used),
-                    Some(if n.percent_used >= 90 {
-                        HealthLevel::Caution
-                    } else {
-                        HealthLevel::Good
-                    }),
-                ),
-                (
-                    "Data units read",
-                    format!(
-                        "{} ({})",
-                        group_digits128(n.data_units_read),
-                        format_bytes(n.data_units_read * 512_000)
-                    ),
-                    None,
-                ),
-                (
-                    "Data units written",
-                    format!(
-                        "{} ({})",
-                        group_digits128(n.data_units_written),
-                        format_bytes(n.data_units_written * 512_000)
-                    ),
-                    None,
-                ),
-                (
-                    "Host read commands",
-                    group_digits128(n.host_read_commands),
-                    None,
-                ),
-                (
-                    "Host write commands",
-                    group_digits128(n.host_write_commands),
-                    None,
-                ),
-                (
-                    "Controller busy time",
-                    format!("{} min", group_digits128(n.controller_busy_minutes)),
-                    None,
-                ),
-                ("Power cycles", group_digits128(n.power_cycles), None),
-                (
-                    "Power-on hours",
-                    format_hours(n.power_on_hours as u64),
-                    None,
-                ),
-                (
-                    "Unsafe shutdowns",
-                    group_digits128(n.unsafe_shutdowns),
-                    None,
-                ),
-                (
-                    "Media and data integrity errors",
-                    group_digits128(n.media_errors),
-                    Some(if n.media_errors == 0 {
-                        HealthLevel::Good
-                    } else {
-                        HealthLevel::Caution
-                    }),
-                ),
-                (
-                    "Error information log entries",
-                    group_digits128(n.error_log_entries),
-                    None,
-                ),
-                (
-                    "Warning temperature time",
-                    format!("{} min", n.warning_temp_minutes),
-                    None,
-                ),
-                (
-                    "Critical temperature time",
-                    format!("{} min", n.critical_temp_minutes),
-                    None,
-                ),
-            ];
-            let mut rows = rows;
-            const SENSORS: [&str; 8] = [
-                "Temperature sensor 1",
-                "Temperature sensor 2",
-                "Temperature sensor 3",
-                "Temperature sensor 4",
-                "Temperature sensor 5",
-                "Temperature sensor 6",
-                "Temperature sensor 7",
-                "Temperature sensor 8",
-            ];
-            for (name, t) in SENSORS.iter().zip(&n.temp_sensors_c) {
-                rows.push((name, format!("{t} °C"), None));
-            }
+            let rows = nvme_rows(n);
             section("NVMe SMART / health information log")
                 .child(card().p_0().children(rows.into_iter().enumerate().map(
                     |(i, (k, v, lvl))| {
@@ -1217,24 +1201,12 @@ fn attr_level(a: &SmartAttribute, media: MediaKind) -> HealthLevel {
 fn attr_value(a: &SmartAttribute) -> String {
     match a.id {
         0xC2 | 0xBE => format!("{} °C", a.raw[0]),
-        0x09 | 0xF0 => format!("{} h", group_digits(a.raw_lo32())),
-        0x01 | 0x07 | 0xC3 => group_digits(a.raw_lo32()),
-        _ => group_digits(a.raw_u64()),
+        0x09 | 0xF0 => format!("{} h", group_digits(a.raw_lo32() as u128)),
+        0x01 | 0x07 | 0xC3 => group_digits(a.raw_lo32() as u128),
+        _ => group_digits(a.raw_u64() as u128),
     }
 }
 
-fn group_digits(v: u64) -> String {
-    group_digits128(v as u128)
-}
-
-fn group_digits128(v: u128) -> String {
-    let s = v.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+fn temperature_color(d: &Disk) -> Rgba {
+    d.temperature.level().map_or(theme::faint(), theme::health)
 }
