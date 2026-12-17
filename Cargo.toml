@@ -10,7 +10,7 @@ keywords = ["smart", "disk", "nvme", "health", "gpui"]
 categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
